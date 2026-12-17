@@ -60,6 +60,10 @@ type Corpus struct {
 	// SpanOrdering holds alternating resources, tied sort fields and duplicate occurrences.
 	SpanOrdering []ptrace.Traces
 
+	// SpanKindCollision holds spans carrying user attributes ("span.kind" and encoded "span@kind")
+	// that must not override or impersonate the span's OTLP kind on filter or decode.
+	SpanKindCollision []ptrace.Traces
+
 	// Queries are the search cases, and QueryTraces the traces they expect, by fixture name.
 	Queries     []*QueryFixtures
 	QueryTraces map[string]ptrace.Traces
@@ -68,30 +72,35 @@ type Corpus struct {
 	// service named "filter-*", which is how the filter cases tell them apart from the rest.
 	Filter map[string]ptrace.Traces
 
-	// hasLarge and hasDuplicates record whether those datasets were built. A backend that has
-	// excused itself from the matching assertion does not pay to write them either, which is
-	// where the cost of the 10k-span trace actually is.
-	hasLarge      bool
-	hasDuplicates bool
-	hasNonFinite  bool
+	// hasLarge, hasDuplicates, hasNonFinite, and hasSpanKindCollision record whether those datasets
+	// were built. A backend that has excused itself from the matching assertion does not pay to
+	// write them either.
+	hasLarge             bool
+	hasDuplicates        bool
+	hasNonFinite         bool
+	hasSpanKindCollision bool
 }
 
 const (
 	// crossServiceMarker is the attribute the RFC 0013 search matches on.
 	crossServiceMarker = "rfc0013.cross.service"
 
-	// largeTraceTest and duplicateSpansTest name the assertions each synthetic dataset exists
-	// for, so that a backend's skip list decides whether the corpus carries it.
-	largeTraceTest     = "GetLargeTrace"
-	duplicateSpansTest = "GetTraceWithDuplicateSpans"
-	nonFiniteTest      = "GetTraceWithNonFiniteDoubles"
+	// largeTraceTest, duplicateSpansTest, nonFiniteTest, and spanKindCollisionTest name the
+	// assertions each synthetic dataset exists for, so that a backend's skip list decides whether
+	// the corpus carries it.
+	largeTraceTest        = "GetLargeTrace"
+	duplicateSpansTest    = "GetTraceWithDuplicateSpans"
+	nonFiniteTest         = "GetTraceWithNonFiniteDoubles"
+	structuredFilterTest  = "FindTracesWithFilter"
+	spanKindCollisionTest = "span_kind_attribute_collisions"
 
-	largeTraceService      = "large-trace-service"
-	nonFiniteService       = "non-finite-service"
-	duplicateSpansService  = "duplicate-spans-service"
-	largeTraceSpanCount    = 10008
-	duplicateTraceSpans    = 200
-	duplicateSpanFrequency = 20
+	largeTraceService        = "large-trace-service"
+	nonFiniteService         = "non-finite-service"
+	duplicateSpansService    = "duplicate-spans-service"
+	spanKindCollisionService = "span-kind-collision"
+	largeTraceSpanCount      = 10008
+	duplicateTraceSpans      = 200
+	duplicateSpanFrequency   = 20
 )
 
 // BuildCorpus assembles the corpus without writing anything, and without needing a storage
@@ -147,6 +156,10 @@ func BuildCorpus(t *testing.T, suiteFixtures []*QueryFixtures, caps capabilities
 	c.QueryTraces["complete_search"] = buildCompleteSearchTrace()
 	c.Pagination = buildPaginationTraces()
 	c.SpanOrdering = buildSpanOrderingTraces()
+	c.hasSpanKindCollision = !skipsTest(caps, structuredFilterTest) && !skipsTest(caps, spanKindCollisionTest)
+	if c.hasSpanKindCollision {
+		c.SpanKindCollision = buildSpanKindCollisionTraces()
+	}
 
 	return c
 }
@@ -301,6 +314,38 @@ func buildPaginationTraces() map[string]ptrace.Traces {
 	return traces
 }
 
+func buildSpanKindCollisionTraces() []ptrace.Traces {
+	base := time.Now().Add(-time.Hour).Truncate(time.Microsecond)
+	specs := []struct {
+		idByte byte
+		name   string
+		kind   ptrace.SpanKind
+		key    string
+	}{
+		{1, "server-with-span.kind", ptrace.SpanKindServer, "span.kind"},
+		{2, "unspecified-with-span.kind", ptrace.SpanKindUnspecified, "span.kind"},
+		{3, "server-with-span@kind", ptrace.SpanKindServer, "span@kind"},
+		{4, "unspecified-with-span@kind", ptrace.SpanKindUnspecified, "span@kind"},
+	}
+	traces := make([]ptrace.Traces, 0, len(specs))
+	for _, spec := range specs {
+		trace := ptrace.NewTraces()
+		rs := trace.ResourceSpans().AppendEmpty()
+		rs.Resource().Attributes().PutStr(otelsemconv.ServiceNameKey, spanKindCollisionService)
+		span := rs.ScopeSpans().AppendEmpty().Spans().AppendEmpty()
+		span.SetTraceID(pcommon.TraceID{0xC1, spec.idByte})
+		span.SetSpanID(pcommon.SpanID{0xC1, spec.idByte})
+		span.SetName(spec.name)
+		span.SetKind(spec.kind)
+		span.Attributes().PutStr(spec.key, "client")
+		start := base.Add(time.Duration(spec.idByte) * time.Millisecond)
+		span.SetStartTimestamp(pcommon.NewTimestampFromTime(start))
+		span.SetEndTimestamp(pcommon.NewTimestampFromTime(start.Add(time.Millisecond)))
+		traces = append(traces, trace)
+	}
+	return traces
+}
+
 // All returns every trace in the corpus, in the order the write phase writes them.
 func (c *Corpus) All() []ptrace.Traces {
 	all := []ptrace.Traces{c.Example}
@@ -319,6 +364,9 @@ func (c *Corpus) All() []ptrace.Traces {
 		all = append(all, c.NonFinite)
 	}
 	all = append(all, c.SpanOrdering...)
+	if c.hasSpanKindCollision {
+		all = append(all, c.SpanKindCollision...)
+	}
 	for _, name := range slices.Sorted(maps(c.Pagination)) {
 		all = append(all, c.Pagination[name])
 	}
